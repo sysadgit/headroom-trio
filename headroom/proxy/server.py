@@ -127,6 +127,8 @@ from headroom.proxy.cost import (
     merge_cost_stats,  # noqa: F401
 )
 from headroom.proxy.device_tokens import TOKEN_HEADER, DeviceTokenStore
+from headroom.proxy.usage_events import KEY_HEADER as USAGE_EVENTS_KEY_HEADER
+from headroom.proxy.usage_events import UsageEventRecorder
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,  # noqa: F401
     EAGER_PRELOAD_TIMEOUT_SECONDS,
@@ -830,6 +832,10 @@ class HeadroomProxy(
         # Per-device tokens that may unlock models the allowlist denies. No-op
         # unless the token file exists (see headroom.proxy.device_tokens).
         self.device_tokens = DeviceTokenStore()
+
+        # Per-request usage events (numbers only). Off unless
+        # HEADROOM_USAGE_EVENTS is set; see headroom.proxy.usage_events.
+        self.usage_events = UsageEventRecorder.from_env()
 
         # Initialize transforms based on routing mode.
         #
@@ -1956,6 +1962,11 @@ class HeadroomProxy(
     async def shutdown(self):
         """Cleanup async resources."""
         self._get_shutdown_event().set()
+        # Flush queued usage events so a restart does not lose the last moments.
+        try:
+            self.usage_events.stop()
+        except Exception:  # pragma: no cover - shutdown must always continue
+            pass
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
             await self.http_client_h1.aclose()
         self.http_client_h1 = None
@@ -3182,6 +3193,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         "/v1/compress",
         "/v1/models",
         "/headroom/whoami",
+        "/usage-events",
     )
 
     # X-Headroom-Stack: SDK adapters (TS openai/anthropic/etc.) tag their
@@ -3420,6 +3432,19 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "expires_at": device.expires_at,
             }
         )
+
+    @app.get("/usage-events")
+    async def usage_events_feed(request: Request, after: int = 0, limit: int = 500):
+        """Per-request usage events (numbers only) after sequence ``after``.
+
+        Needs the read key in ``x-headroom-events-key``. Anything else, including
+        the feature being off or no key being configured, answers 404 so the
+        route is invisible to scanners. Never contains prompt or reply text.
+        """
+        recorder = proxy.usage_events
+        if not recorder.key_is_valid(request.headers.get(USAGE_EVENTS_KEY_HEADER)):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        return JSONResponse(recorder.events_after(after, limit))
 
     # Health & Metrics
     @app.get("/livez")

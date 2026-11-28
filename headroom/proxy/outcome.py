@@ -495,6 +495,25 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         local_input_tokens=outcome.optimized_tokens,
     )
 
+    # 1b. Per-request usage event (numbers only, opt-in). ``record`` only
+    #     appends to a bounded queue and never raises, so it cannot slow or
+    #     fail the request. See headroom.proxy.usage_events.
+    usage_events = getattr(handler, "usage_events", None)
+    if usage_events is not None:
+        usage_events.record(
+            project=project,
+            model=outcome.model,
+            provider=outcome.provider,
+            status=outcome.status_code,
+            input_tokens=billed_input_tokens,
+            output_tokens=outcome.output_tokens,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            uncached_input_tokens=outcome.uncached_input_tokens,
+            tokens_saved=outcome.tokens_saved,
+            latency_ms=outcome.total_latency_ms,
+        )
+
     # 2. Cost tracker (optional).
     cost_tracker = getattr(handler, "cost_tracker", None)
     if cost_tracker is not None:
