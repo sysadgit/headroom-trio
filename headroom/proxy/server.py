@@ -3224,6 +3224,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         "/v1/compress",
         "/v1/models",
         "/headroom/whoami",
+        "/headroom/daily-cap",
         "/usage-events",
     )
 
