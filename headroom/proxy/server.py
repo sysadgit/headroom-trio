@@ -126,6 +126,7 @@ from headroom.proxy.cost import (
     build_session_summary,  # noqa: F401
     merge_cost_stats,  # noqa: F401
 )
+from headroom.proxy.daily_cap import DailyCap
 from headroom.proxy.device_tokens import TOKEN_HEADER, DeviceTokenStore
 from headroom.proxy.usage_events import KEY_HEADER as USAGE_EVENTS_KEY_HEADER
 from headroom.proxy.usage_events import UsageEventRecorder
@@ -756,6 +757,11 @@ def _external_compressor_selection(compressors: set[str] | None) -> list[str] | 
     return external or None
 
 
+def _latest_subscription_snapshot():
+    tracker = get_subscription_tracker()
+    return tracker.latest_snapshot if tracker is not None else None
+
+
 class HeadroomProxy(
     StreamingMixin,
     AnthropicHandlerMixin,
@@ -832,6 +838,9 @@ class HeadroomProxy(
         # Per-device tokens that may unlock models the allowlist denies. No-op
         # unless the token file exists (see headroom.proxy.device_tokens).
         self.device_tokens = DeviceTokenStore()
+        # Team-wide daily cap on the weekly allowance. Off unless the settings file
+        # says otherwise (see headroom.proxy.daily_cap). Fails open on any problem.
+        self.daily_cap = DailyCap(snapshot_getter=_latest_subscription_snapshot)
 
         # Per-request usage events (numbers only). Off unless
         # HEADROOM_USAGE_EVENTS is set; see headroom.proxy.usage_events.
@@ -1372,6 +1381,19 @@ class HeadroomProxy(
                 "optimize": self.config.optimize,
                 "backend": self.config.backend,
                 "memory_enabled": self.config.memory_enabled,
+            },
+        )
+
+    def _reject_if_daily_cap(self) -> JSONResponse | None:
+        """Return a clear 400 when the team's daily cap is reached (enforce mode), else None."""
+        decision = self.daily_cap.check()
+        if not decision.blocked:
+            return None
+        return JSONResponse(
+            status_code=400,
+            content={
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": decision.message},
             },
         )
 
@@ -3412,6 +3434,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     from headroom.proxy.extensions import install_all as _install_extensions
 
     _install_extensions(app, config, enabled=getattr(config, "proxy_extensions", None))
+
+    @app.get("/headroom/daily-cap")
+    async def headroom_daily_cap():
+        """Today's count against the daily cap. Numbers only, no names."""
+        return JSONResponse(proxy.daily_cap.status())
 
     @app.get("/headroom/whoami")
     async def headroom_whoami(request: Request):
