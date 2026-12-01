@@ -163,6 +163,7 @@ from headroom.proxy.modes import (
 from headroom.proxy.probe_recorder import probe_recorder_from_env
 from headroom.proxy.project_context import (
     classify_project,
+    get_current_project,
     is_team_tagged_project,
     set_current_project,
     strip_project_path_prefix,
@@ -1384,9 +1385,17 @@ class HeadroomProxy(
             },
         )
 
-    def _reject_if_daily_cap(self) -> JSONResponse | None:
-        """Return a clear 400 when the team's daily cap is reached (enforce mode), else None."""
-        decision = self.daily_cap.check()
+    def _reject_if_daily_cap(self, request: Request | None = None) -> JSONResponse | None:
+        """Return a clear 400 when the team's daily cap is reached (enforce mode), else None.
+
+        People and devices on the exemption list are let through.
+        """
+        person = device_name = None
+        if request is not None:
+            person = classify_project(request.headers) or get_current_project()
+            device = self.device_tokens.lookup(request.headers.get(TOKEN_HEADER))
+            device_name = device.name if device is not None else None
+        decision = self.daily_cap.check(person, device_name)
         if not decision.blocked:
             return None
         return JSONResponse(

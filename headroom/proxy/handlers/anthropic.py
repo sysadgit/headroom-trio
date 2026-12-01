@@ -705,7 +705,7 @@ class AnthropicHandlerMixin:
                 body_mutation_tracker.mark_mutated("sanitize_model_id")
             if (blocked := self._reject_if_model_not_allowed(model, request)) is not None:
                 return blocked
-            if (capped := self._reject_if_daily_cap()) is not None:
+            if (capped := self._reject_if_daily_cap(request)) is not None:
                 return capped
             messages = body.get("messages", [])
             # Strip streaming-only "index" keys from request content blocks BEFORE any

@@ -18,8 +18,14 @@ Rules kept deliberately safe, because this can stop everyone at once:
 
 Settings file (JSON object)::
 
-    {"mode": "enforce", "daily_points": 15, "lift_until": null,
+    {"mode": "enforce", "daily_points": 15, "starts_on": "2026-12-02",
+     "exempt_people": ["ceo:vignesh"], "exempt_devices": [], "lift_until": null,
      "updated_at": "2026-12-01T10:00:00Z", "updated_by": "admin"}
+
+``starts_on`` (India-time day) keeps the cap quiet until that day. People and devices
+listed as exempt are never blocked. A person is the ``team:name`` project label; it is
+self-declared by the client, so a device (the name of a device token) is the stronger
+way to exempt someone.
 
 ``lift_until`` (an ISO time) pauses the cap until then, for emergencies.
 """
@@ -91,8 +97,21 @@ class Limits:
     mode: str = "off"
     daily_points: float = 15.0
     lift_until: datetime | None = None
+    starts_on: str | None = None
+    exempt_people: tuple = ()
+    exempt_devices: tuple = ()
     updated_at: str | None = None
     updated_by: str | None = None
+
+
+def _names(raw: Any, label: str) -> tuple:
+    if raw in (None, []):
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ValueError("%s must be a list of names" % label)
+    if len(raw) > 500:
+        raise ValueError("%s is too long" % label)
+    return tuple(dict.fromkeys(x.strip()[:128] for x in raw))
 
 
 def parse_limits(raw: Any) -> Limits:
@@ -111,10 +130,20 @@ def parse_limits(raw: Any) -> Limits:
     lift_at = _parse_time(lift) if lift else None
     if lift and lift_at is None:
         raise ValueError("lift_until must be an ISO time or null")
+    starts = raw.get("starts_on")
+    if starts is not None:
+        try:
+            datetime.strptime(str(starts), "%Y-%m-%d")
+        except ValueError:
+            raise ValueError("starts_on must be a date like 2026-12-02 or null") from None
+        starts = str(starts)
     return Limits(
         mode=mode,
         daily_points=float(points),
         lift_until=lift_at,
+        starts_on=starts,
+        exempt_people=_names(raw.get("exempt_people"), "exempt_people"),
+        exempt_devices=_names(raw.get("exempt_devices"), "exempt_devices"),
         updated_at=raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
         updated_by=str(raw.get("updated_by"))[:64] if raw.get("updated_by") else None,
     )
@@ -241,14 +270,14 @@ class DailyCap:
         return None
 
     # ---- the decision -------------------------------------------------------
-    def check(self) -> Decision:
+    def check(self, person: str | None = None, device: str | None = None) -> Decision:
         try:
-            return self._check()
+            return self._check(person, device)
         except Exception:  # fail open, always
             logger.exception("event=daily_cap_check_failed failing open")
             return OPEN
 
-    def _check(self) -> Decision:
+    def _check(self, person: str | None, device: str | None) -> Decision:
         now = self._clock()
         with self._lock:
             self._refresh_limits()
@@ -264,15 +293,21 @@ class DailyCap:
                     logger.warning("event=daily_cap_open reason=%r", reason)
                 return OPEN
             self._last_logged = None
+            if limits.starts_on and ist_day(now) < limits.starts_on:
+                return OPEN  # not started yet
             if self._state.get("day") != ist_day(now):
                 return OPEN  # new day, no fresh reading yet: do not carry yesterday's block over
             rise = float(self._state.get("rise", 0.0))
             if rise < limits.daily_points:
                 return OPEN
+        if (person and person in limits.exempt_people) or (device and device in limits.exempt_devices):
+            logger.info("event=daily_cap_exempt person=%s device=%s", person, device)
+            return OPEN
         message = (
-            "The team's daily Claude Code cap has been reached (%.0f%% of the weekly allowance "
-            "used today, limit %.0f%%). Claude access resumes at 00:00 IST. Please use another "
-            "provider until then." % (rise, limits.daily_points)
+            "Claude usage is being blocked by your organisation. The team has reached today's "
+            "daily Claude limit (%.0f%% of the weekly allowance used today, limit %.0f%%). "
+            "Access resumes at 00:00 IST. Please use another provider until then, or ask an "
+            "admin if you need an exemption." % (rise, limits.daily_points)
         )
         if limits.mode == "dry_run":
             logger.info("event=daily_cap_would_block rise=%.1f cap=%g", rise, limits.daily_points)
@@ -297,9 +332,13 @@ class DailyCap:
                 "day": ist_day(now),
                 "blocked_now": limits.mode == "enforce"
                 and not lifted
+                and not (limits.starts_on and ist_day(now) < limits.starts_on)
                 and reason is None
                 and today_rise >= limits.daily_points,
                 "lift_until": limits.lift_until.isoformat() if limits.lift_until else None,
+                "starts_on": limits.starts_on,
+                "exempt_people": list(limits.exempt_people),
+                "exempt_devices": list(limits.exempt_devices),
                 "resumes_at": next_ist_midnight(now).isoformat(),
                 "reading_problem": reason,
                 "updated_at": limits.updated_at,

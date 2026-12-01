@@ -61,7 +61,7 @@ def test_blocks_when_rise_reaches_cap_and_message_is_clear(tmp_path):
     clock.advance(minutes=5)
     feed(box, clock, 75)
     d = cap.check()
-    assert d.blocked and "daily Claude Code cap" in d.message and "00:00 IST" in d.message
+    assert d.blocked and "blocked by your organisation" in d.message and "00:00 IST" in d.message
     assert cap.status()["blocked_now"] is True
 
 
@@ -140,6 +140,42 @@ def test_bad_settings_keep_last_good(tmp_path):
     assert cap.check().blocked  # last good settings still in force
 
 
+def _blocked_state(tmp_path, extra):
+    cap, box, clock = make(tmp_path, dict({"mode": "enforce", "daily_points": 5}, **extra))
+    feed(box, clock, 10)
+    cap.check()
+    clock.advance(minutes=5)
+    feed(box, clock, 40)
+    return cap
+
+
+def test_exempt_person_and_device_continue(tmp_path):
+    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh"], "exempt_devices": ["vignesh-mac"]})
+    assert cap.check("developer:x", None).blocked
+    assert not cap.check("ceo:vignesh", None).blocked
+    assert not cap.check("developer:x", "vignesh-mac").blocked
+    assert cap.check(None, None).blocked  # unlabelled requests are not exempt
+    assert cap.status()["exempt_people"] == ["ceo:vignesh"]
+
+
+def test_revoking_an_exemption_takes_effect_on_reload(tmp_path):
+    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh"]})
+    assert not cap.check("ceo:vignesh", None).blocked
+    (tmp_path / "cap.json").write_text(json.dumps({"mode": "enforce", "daily_points": 5, "exempt_people": []}))
+    assert cap.check("ceo:vignesh", None).blocked
+
+
+def test_starts_on_keeps_cap_quiet_until_that_day(tmp_path):
+    cap = _blocked_state(tmp_path, {"starts_on": "2026-12-02"})  # T0 is 1 Dec IST
+    assert not cap.check("developer:x", None).blocked
+    assert cap.status()["blocked_now"] is False
+
+
+def test_message_says_the_org_is_blocking(tmp_path):
+    d = _blocked_state(tmp_path, {}).check("developer:x", None)
+    assert "blocked by your organisation" in d.message and "00:00 IST" in d.message
+
+
 def test_lift_until_pauses_the_cap(tmp_path):
     lift = (T0 + timedelta(hours=3)).isoformat()
     cap, box, clock = make(tmp_path, {"mode": "enforce", "daily_points": 5, "lift_until": lift})
@@ -167,7 +203,7 @@ def test_counter_survives_restart(tmp_path):
 @pytest.mark.parametrize(
     "raw",
     [[], {"mode": "stop"}, {"daily_points": 0}, {"daily_points": 500}, {"daily_points": True},
-     {"lift_until": "junk"}],
+     {"lift_until": "junk"}, {"starts_on": "tomorrow"}, {"exempt_people": "ceo"}, {"exempt_people": [""]}],
 )
 def test_parse_rejects_bad_settings(raw):
     with pytest.raises(ValueError):
