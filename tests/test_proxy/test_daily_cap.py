@@ -116,17 +116,31 @@ def test_window_reset_counts_new_usage_not_a_fall(tmp_path):
     assert cap.check().blocked  # 6 + 10 = 16
 
 
-def test_stale_or_missing_reading_fails_open(tmp_path):
+def test_no_reading_fails_open(tmp_path):
     cap, box, clock = make(tmp_path, {"mode": "enforce", "daily_points": 1})
-    assert not cap.check().blocked  # no reading
+    assert not cap.check().blocked  # no reading at all
+
+
+def test_stale_reading_fails_open_when_under_cap(tmp_path):
+    cap, box, clock = make(tmp_path, {"mode": "enforce", "daily_points": 15})
+    feed(box, clock, 10)
+    cap.check()
+    clock.advance(hours=2)  # reading is now old and nothing says the cap was hit
+    assert not cap.check().blocked
+    assert "stale" in cap.status()["reading_problem"]
+
+
+def test_block_holds_when_reading_goes_stale(tmp_path):
+    cap, box, clock = make(tmp_path, {"mode": "enforce", "daily_points": 1})
     feed(box, clock, 10)
     cap.check()
     clock.advance(minutes=5)
     feed(box, clock, 40)
     assert cap.check().blocked
-    clock.advance(hours=2)  # reading now old
-    assert not cap.check().blocked
-    assert "stale" in cap.status()["reading_problem"]
+    clock.advance(hours=3)  # nobody can send requests, so no fresh reading arrives
+    assert cap.check().blocked
+    clock.now = next_ist_midnight(T0) + timedelta(minutes=1)
+    assert not cap.check().blocked  # new day
 
 
 def test_bad_settings_keep_last_good(tmp_path):

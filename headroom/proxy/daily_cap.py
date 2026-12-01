@@ -287,19 +287,19 @@ class DailyCap:
             reason = self._update_counter(now)  # keep counting while lifted, so the tally stays right
             if limits.lift_until is not None and now < limits.lift_until:
                 return OPEN
-            if reason is not None:
-                if self._last_logged != reason:
-                    self._last_logged = reason
-                    logger.warning("event=daily_cap_open reason=%r", reason)
-                return OPEN
-            self._last_logged = None
             if limits.starts_on and ist_day(now) < limits.starts_on:
                 return OPEN  # not started yet
             if self._state.get("day") != ist_day(now):
-                return OPEN  # new day, no fresh reading yet: do not carry yesterday's block over
+                return OPEN  # new day, no count yet: do not carry yesterday's block over
             rise = float(self._state.get("rise", 0.0))
             if rise < limits.daily_points:
-                return OPEN
+                if reason is not None and self._last_logged != reason:
+                    logger.warning("event=daily_cap_open reason=%r", reason)
+                self._last_logged = reason
+                return OPEN  # under the cap, or no usable reading to say otherwise: fail open
+            # Over the cap today. Once blocked nobody sends requests, so the usage reading goes stale;
+            # the tally cannot go down within a day, so the block holds until midnight regardless.
+            self._last_logged = None
         if (person and person in limits.exempt_people) or (device and device in limits.exempt_devices):
             logger.info("event=daily_cap_exempt person=%s device=%s", person, device)
             return OPEN
@@ -333,7 +333,6 @@ class DailyCap:
                 "blocked_now": limits.mode == "enforce"
                 and not lifted
                 and not (limits.starts_on and ist_day(now) < limits.starts_on)
-                and reason is None
                 and today_rise >= limits.daily_points,
                 "lift_until": limits.lift_until.isoformat() if limits.lift_until else None,
                 "starts_on": limits.starts_on,
