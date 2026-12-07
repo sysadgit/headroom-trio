@@ -164,7 +164,9 @@ def _blocked_state(tmp_path, extra):
 
 
 def test_exempt_person_and_device_continue(tmp_path):
-    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh"], "exempt_devices": ["vignesh-mac"]})
+    until = "2026-12-01T12:00:00+00:00"
+    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh"], "exempt_devices": ["vignesh-mac"],
+                                    "exempt_until": {"person:ceo:vignesh": until, "device:vignesh-mac": until}})
     assert cap.check("developer:x", None).blocked
     assert not cap.check("ceo:vignesh", None).blocked
     assert not cap.check("developer:x", "vignesh-mac").blocked
@@ -173,10 +175,21 @@ def test_exempt_person_and_device_continue(tmp_path):
 
 
 def test_revoking_an_exemption_takes_effect_on_reload(tmp_path):
-    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh"]})
+    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh"],
+                                    "exempt_until": {"person:ceo:vignesh": "2026-12-01T12:00:00+00:00"}})
     assert not cap.check("ceo:vignesh", None).blocked
     (tmp_path / "cap.json").write_text(json.dumps({"mode": "enforce", "daily_points": 5, "exempt_people": []}))
     assert cap.check("ceo:vignesh", None).blocked
+
+
+def test_exemption_expires_and_one_without_expiry_is_not_exempt(tmp_path):
+    cap = _blocked_state(tmp_path, {"exempt_people": ["ceo:vignesh", "dev:old"],
+                                    "exempt_until": {"person:ceo:vignesh": "2026-12-01T06:30:00+00:00"}})
+    assert not cap.check("ceo:vignesh", None).blocked
+    assert cap.check("dev:old", None).blocked  # permanent (no expiry) exemptions no longer exist
+    cap._clock.advance(hours=1) if hasattr(cap, "_clock") and hasattr(cap._clock, "advance") else None
+    cap._clock = lambda: datetime(2026, 12, 1, 7, 30, tzinfo=UTC)
+    assert cap.check("ceo:vignesh", None).blocked  # expired
 
 
 def test_starts_on_keeps_cap_quiet_until_that_day(tmp_path):

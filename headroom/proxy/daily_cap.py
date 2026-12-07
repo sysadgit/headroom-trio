@@ -36,7 +36,7 @@ import json
 import logging
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -100,6 +100,7 @@ class Limits:
     starts_on: str | None = None
     exempt_people: tuple = ()
     exempt_devices: tuple = ()
+    exempt_until: Any = field(default_factory=dict)  # "person:team:name" / "device:name" -> expiry time
     updated_at: str | None = None
     updated_by: str | None = None
 
@@ -112,6 +113,25 @@ def _names(raw: Any, label: str) -> tuple:
     if len(raw) > 500:
         raise ValueError("%s is too long" % label)
     return tuple(dict.fromkeys(x.strip()[:128] for x in raw))
+
+
+def _expiries(raw: Any) -> dict:
+    out: dict = {}
+    if isinstance(raw, dict):
+        for key, value in list(raw.items())[:1000]:
+            moment = _parse_time(value) if isinstance(value, str) else None
+            if isinstance(key, str) and moment is not None:
+                out[key] = moment
+    return out
+
+
+def is_exempt(limits: "Limits", kind: str, name: str | None, now: datetime) -> bool:
+    """Exempt only while the expiry time has not passed. A name without an expiry is not exempt."""
+    if not name:
+        return False
+    names = limits.exempt_people if kind == "person" else limits.exempt_devices
+    until = limits.exempt_until.get("%s:%s" % (kind, name))
+    return name in names and until is not None and now < until
 
 
 def parse_limits(raw: Any) -> Limits:
@@ -144,6 +164,7 @@ def parse_limits(raw: Any) -> Limits:
         starts_on=starts,
         exempt_people=_names(raw.get("exempt_people"), "exempt_people"),
         exempt_devices=_names(raw.get("exempt_devices"), "exempt_devices"),
+        exempt_until=_expiries(raw.get("exempt_until")),
         updated_at=raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
         updated_by=str(raw.get("updated_by"))[:64] if raw.get("updated_by") else None,
     )
@@ -300,7 +321,7 @@ class DailyCap:
             # Over the cap today. Once blocked nobody sends requests, so the usage reading goes stale;
             # the tally cannot go down within a day, so the block holds until midnight regardless.
             self._last_logged = None
-        if (person and person in limits.exempt_people) or (device and device in limits.exempt_devices):
+        if is_exempt(limits, "person", person, now) or is_exempt(limits, "device", device, now):
             logger.info("event=daily_cap_exempt person=%s device=%s", person, device)
             return OPEN
         message = (
@@ -338,6 +359,7 @@ class DailyCap:
                 "starts_on": limits.starts_on,
                 "exempt_people": list(limits.exempt_people),
                 "exempt_devices": list(limits.exempt_devices),
+                "exempt_until": {k: v.isoformat() for k, v in limits.exempt_until.items()},
                 "resumes_at": next_ist_midnight(now).isoformat(),
                 "reading_problem": reason,
                 "updated_at": limits.updated_at,
