@@ -841,8 +841,9 @@ class StreamingMixin:
         parsed_response: dict[str, Any] | None = None,
         client: str | None = None,
         waste_signals: dict[str, int] | None = None,
+        status_code: int = 200,
     ) -> None:
-        from headroom.proxy.outcome import RequestOutcome
+        from headroom.proxy.outcome import RequestOutcome, provider_total_input_tokens
 
         outcome_provider = outcome_provider or provider
         total_latency = (time.time() - start_time) * 1000
@@ -880,7 +881,12 @@ class StreamingMixin:
 
         output_tokens = stream_state["output_tokens"]
         output_tokens_source = "provider"
-        if output_tokens is None:
+        if status_code >= 400:
+            # The provider rejected the request: the body is an error message, not a reply. Estimating output
+            # tokens from its size (bytes // 40) booked a few phantom tokens for every rejected request.
+            output_tokens = 0
+            output_tokens_source = "upstream_error"
+        elif output_tokens is None:
             output_tokens = stream_state["total_bytes"] // 40
             output_tokens_source = "estimated_bytes"
             logger.warning(
@@ -909,6 +915,28 @@ class StreamingMixin:
         uncached_input_tokens = max(
             effective_optimized_tokens - cache_read_tokens - cache_write_tokens, 0
         )
+
+        # Anthropic reports its own prompt size; use it instead of the local tokenizer's estimate, which can be
+        # several times too high for conversations carrying images, files or other large blocks. ``input_tokens``
+        # there is only the uncached part, so the whole prompt adds the two cache counters.
+        provider_input_tokens = 0
+        if outcome_provider == "anthropic" and status_code < 400:
+            provider_input_tokens = provider_total_input_tokens(
+                {
+                    "input_tokens": stream_state.get("input_tokens"),
+                    "cache_read_input_tokens": cache_read_tokens,
+                    "cache_creation_input_tokens": cache_write_tokens,
+                }
+            )
+            if provider_input_tokens > 0:
+                uncached_input_tokens = stream_state.get("input_tokens") or 0
+            else:
+                logger.warning(
+                    "[%s] Anthropic stream ended with no usage reported; falling back to the local "
+                    "input estimate (%d tokens)",
+                    request_id,
+                    effective_optimized_tokens,
+                )
 
         # Prefix-tracker mutation is provider-specific state that lives
         # outside the metric funnel. Run it before the funnel so the next
@@ -991,6 +1019,8 @@ class StreamingMixin:
             pipeline_timing=pipeline_timing,
             original_messages=original_messages,
             waste_signals=waste_signals,
+            status_code=status_code,
+            provider_input_tokens=provider_input_tokens,
         )
         await self._record_request_outcome(outcome)
 
@@ -1370,6 +1400,7 @@ class StreamingMixin:
                 original_messages=original_messages,
                 client=client,
                 waste_signals=waste_signals,
+                status_code=upstream_response.status_code,
             )
             self._cleanup_mid_turn_stream(session_key)
             return Response(

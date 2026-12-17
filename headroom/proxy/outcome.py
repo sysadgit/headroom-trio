@@ -261,6 +261,8 @@ class RequestOutcome:
         pipeline_timing: dict[str, float] | None = None,
         waste_signals: dict[str, int] | None = None,
         original_messages: list[dict] | None = None,
+        status_code: int = 200,
+        provider_input_tokens: int = 0,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
         finalize. Three streaming finalizers
@@ -340,6 +342,8 @@ class RequestOutcome:
             cache_write_1h_tokens=cache_write_1h_tokens,
             uncached_input_tokens=uncached_input_tokens,
             cache_inferred=cache_inferred,
+            status_code=status_code,
+            provider_input_tokens=provider_input_tokens,
             total_latency_ms=total_latency_ms,
             overhead_ms=overhead_ms,
             ttfb_ms=ttfb_ms,
@@ -356,6 +360,49 @@ class RequestOutcome:
 
 
 # ── The funnel ───────────────────────────────────────────────────────
+
+
+def _record_failed_usage_event(handler: Any, outcome: RequestOutcome) -> None:
+    """Write the usage event for a request the provider rejected: real status, zero tokens, never raises."""
+    usage_events = getattr(handler, "usage_events", None)
+    if usage_events is None:
+        return
+    try:
+        from headroom.proxy.project_context import get_current_project
+
+        usage_events.record(
+            project=outcome.project or get_current_project(),
+            model=outcome.model,
+            provider=outcome.provider,
+            status=outcome.status_code,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            uncached_input_tokens=0,
+            tokens_saved=0,
+            latency_ms=outcome.total_latency_ms,
+        )
+    except Exception:  # pragma: no cover - a usage event must never fail a request
+        pass
+
+
+def provider_total_input_tokens(usage: Any) -> int:
+    """The whole prompt as the PROVIDER counted it, from an Anthropic-style ``usage`` object.
+
+    Anthropic's ``input_tokens`` is only the part that was neither read from nor written to the prompt cache, so
+    the full prompt is ``input_tokens + cache_read_input_tokens + cache_creation_input_tokens``. Returns 0 when the
+    provider reported no usage at all (an error body, a dropped stream): the caller then must NOT invent a number
+    from the local tokenizer when the request failed upstream.
+    """
+    if not isinstance(usage, dict):
+        return 0
+    total = 0
+    for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total += value
+    return total
 
 
 async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
@@ -427,10 +474,15 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # exhaustion) must not feed the savings/cost/log success stats; that would
     # let a failed request inflate the save-rate. Record it as failed and stop,
     # mirroring the pre-passthrough behaviour where an exhausted 5xx raised and
-    # was counted via record_failed. 4xx stay on the normal funnel: they are
-    # client errors the proxy still served.
-    if outcome.status_code >= 500:
+    # was counted via record_failed. 4xx now take the same path: the provider
+    # rejected the request (for example "prompt is too long") and processed
+    # nothing, so booking the proxy's own size estimate as usage invented
+    # millions of tokens that never touched anyone's allowance. A per-request
+    # usage event is still written, with the real status and ZERO tokens, so
+    # error rates stay visible.
+    if outcome.status_code >= 400:
         await handler.metrics.record_failed(provider=outcome.provider)
+        _record_failed_usage_event(handler, outcome)
         return
 
     # Output-shaping savings ledger (counterfactual estimator). The shaper

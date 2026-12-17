@@ -36,7 +36,7 @@ from headroom.proxy.image_isolation import run_image_compression_isolated
 from headroom.proxy.memory_decision import MemoryDecision
 from headroom.proxy.memory_query import MemoryQuery
 from headroom.proxy.model_router import estimate_input_tokens
-from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.outcome import RequestOutcome, provider_total_input_tokens
 
 logger = logging.getLogger("headroom.proxy")
 
@@ -3381,6 +3381,7 @@ class AnthropicHandlerMixin:
                         cw_5m_tokens = 0
                         cw_1h_tokens = 0
                         uncached_input_tokens = 0
+                        provider_input_tokens = 0
                         if resp_json:
                             usage = resp_json.get("usage", {})
                             output_tokens = usage.get("output_tokens", 0)
@@ -3390,6 +3391,10 @@ class AnthropicHandlerMixin:
                                 usage
                             )
                             uncached_input_tokens = usage.get("input_tokens", 0)
+                            # The provider's own prompt size (input + cache read + cache write) is what
+                            # usage is booked from; the local tokenizer estimate is only a fallback.
+                            if response.status_code < 400:
+                                provider_input_tokens = provider_total_input_tokens(usage)
 
                         # Track cache bust: tokens that lost their cache discount due to compression.
                         # If we had X tokens cached last turn and only Y hit cache this turn,
@@ -3515,6 +3520,7 @@ class AnthropicHandlerMixin:
                                 status_code=response.status_code,
                                 original_tokens=original_tokens,
                                 optimized_tokens=optimized_tokens,
+                                provider_input_tokens=provider_input_tokens,
                                 output_tokens=output_tokens,
                                 tokens_saved=tokens_saved,
                                 attempted_input_tokens=optimized_tokens + tokens_saved,

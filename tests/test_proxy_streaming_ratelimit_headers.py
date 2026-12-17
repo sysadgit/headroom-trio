@@ -323,8 +323,11 @@ class TestStreamingRatelimitHeaderForwarding:
             503,
             "https://api.anthropic.com/v1/messages",
         )
-        proxy.metrics.record_request.assert_awaited_once()
-        proxy.cost_tracker.record_tokens.assert_called_once()
+        # A rejected request processed nothing upstream, so it is recorded as a failure and books no
+        # tokens (it used to be booked as a success with the proxy's own size estimate).
+        proxy.metrics.record_failed.assert_awaited_once_with(provider="anthropic")
+        proxy.metrics.record_request.assert_not_awaited()
+        proxy.cost_tracker.record_tokens.assert_not_called()
         mock_response.aclose.assert_awaited_once()
 
     @pytest.mark.asyncio
